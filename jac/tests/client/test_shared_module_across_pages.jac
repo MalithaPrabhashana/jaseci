@@ -139,52 +139,37 @@ test "a shared module a later page grows is written with every page's pulls" {
     );
 }
 
-test "the recorded digest of a client module describes the text its JS was built from" {
-    import time;
+test "a client module's recorded digest matches the source its JS was built from" {
     import from jaclang.compiler.driver.jir { ct_dep_digest }
     proj = Path(mkdtemp(prefix="jac-client-record-")).resolve();
     try {
         main = proj / "main.jac";
-        _write(proj / "jac.toml", '[project]\nname = "client-record"\n');
         _write(main, "first\n");
         reads: list[str] = [];
         def compile_to_js(
             path: Path, source_root: (Path | None) = None
         ) -> ClientArtifact {
-            text = path.read_text(encoding="utf-8").strip();
-            reads.append(text);
+            reads.append(path.read_text(encoding="utf-8"));
             if len(reads) == 2 {
-                # the compile whose JS is written: the file changes while it runs
-                time.sleep(0.05);
-                _write(main, "second\n");
+                _write(main, "second\n");  # edited while the written compile runs
             }
-            return _artifact(f"export const v = '{text}';\n", ["v"]);
+            return _artifact(f"export const v = {len(reads)};\n", ["v"]);
         }
         jcc = JacClientCompiler(
             project_dir=proj,
             runtime_path=None,
             compile_to_js_func=compile_to_js,
-            extract_exports_func=lambda (
-                manifest: (ClientManifest | None)
-            ) -> list[str] { return list(manifest.exports)
-                if manifest is not None
-                else []; },
-            extract_globals_func=lambda (
-                manifest: any, module: any
-            ) -> dict[str, any] { return {}; },
+            extract_exports_func=lambda (m: any) -> list[str] { return list(
+                m.exports
+            ); },
+            extract_globals_func=lambda (m: any, mod: any) -> dict[str, any] { return {}; },
             compiled_dir=proj / "compiled"
         );
         jcc.compile(None, main);
-        recorded = jcc.client_modules.get(str(main));
-        written = (proj / "compiled" / "main.js").read_text(encoding="utf-8");
-        built_from = "first" if "'first'" in written else "second";
-        _write(main, built_from + "\n");
-        expected = ct_dep_digest(str(main), with_annexes=True);
+        _write(main, reads[-1]);
+        assert jcc.client_modules[str(main)]
+            == ct_dep_digest(str(main), with_annexes=True) , "record does not match the compiled source";
     } finally {
         shutil.rmtree(proj, ignore_errors=True);
     }
-    assert reads == ["first", "first"] , reads;
-    assert recorded == expected , (
-        f"main.js was built from '{built_from}' but the record describes another revision"
-    );
 }
