@@ -855,49 +855,89 @@ test "a facade stub knits star imports with overloads in every process" {
     }
 }
 
-test "get_bytecode busts in-memory hub when .impl.jac changes" {
-    # Regression: in a persistent process, editing a .impl.jac annex left a
-    # stale in-memory module in mod.hub; get_bytecode returned it with no
-    # freshness check. Cold runs were fine (disk cache busts via modkey).
-    with tempfile.TemporaryDirectory(dir=_test_tmp_dir) as d {
-        mod = os.path.join(d, "mod.jac");
-        impl_file = os.path.join(d, "mod.impl.jac");
-        with open(mod, "w") as f {
-            f.write(
-                "obj Thing {\n    has tag: int = 0;\n    def get_tag() -> int;\n}\n"
-            );
-        }
-        def write_body(v: int) {
-            with open(impl_file, "w") as f {
-                f.write(
-                    "impl Thing.get_tag() -> int {\n    return " + str(v) + ";\n}\n"
-                );
+test "get_bytecode recompiles a module whose files changed after they were read" {
+    import from unittest.mock { patch }
+    import from jaclang.compiler.driver.progstate { ModuleHub }
+    original_install = ModuleHub.install;
+    # (case, file edited, when it is edited, read back after a restart)
+    for (label, edited, point, restart) in [
+        ("annex edited after the compile", "mod.impl.jac", "after compile", False),
+        ("module edited while it compiles", "mod.jac", "before install", False),
+        ("module edited before its bytecode", "mod.jac", "after install", False),
+        (
+            "module edited while it compiles, then a restart",
+            "mod.jac",
+            "before install",
+            True
+        )
+    ] {
+        with tempfile.TemporaryDirectory(dir=_test_tmp_dir) as d {
+            mod = os.path.realpath(os.path.join(d, "mod.jac"));
+            impl_file = os.path.join(d, "mod.impl.jac");
+            def write(tag: int, extra: int) {
+                with open(mod, "w") as f {
+                    f.write(
+                        "obj Thing {\n    has tag: int = "
+                            + str(tag)
+                            + ";\n    def get_tag() -> int;\n}\n"
+                    );
+                }
+                with open(impl_file, "w") as f {
+                    f.write(
+                        "impl Thing.get_tag() -> int {\n    return self.tag + "
+                            + str(extra)
+                            + ";\n}\n"
+                    );
+                }
             }
+            write(10, 1);
+            done: list[bool] = [];
+            def edit {
+                if not done {
+                    done.append(True);
+                    time.sleep(0.05);
+                    if edited == "mod.jac" {
+                        write(20, 1);
+                    } else {
+                        write(10, 2);
+                    }
+                }
+            }
+            def install(hub: any, path: str, m: any) -> any {
+                if path == mod and point == "before install" {
+                    edit();
+                }
+                prev = original_install(hub, path, m);
+                if path == mod and point == "after install" {
+                    edit();
+                }
+                return prev;
+            }
+            def tag_of(compiler: JacCompiler, prog: JacProgram) -> int {
+                code = compiler.get_bytecode(mod, prog);
+                assert code is not None , label;
+                ns: dict[str, any] = {};
+                exec(code, ns);
+                return ns["Thing"]().get_tag();
+            }
+            compiler = JacCompiler();
+            prog = JacProgram();
+            with patch.object(ModuleHub, 'install', install) {
+                tag_of(compiler, prog);
+            }
+            if point == "after compile" {
+                edit();
+            }
+            assert done , label;
+            expected = 21 if edited == "mod.jac" else 12;
+            if restart {
+                # nothing in memory: only the on-disk cache can answer
+                compiler = JacCompiler();
+                prog = JacProgram();
+            }
+            got = tag_of(compiler, prog);
+            assert got == expected , f"{label}: stale module reused, got {got}";
         }
-        write_body(10);
-        past = time.time() - 5;
-        os.utime(mod, (past, past));
-        os.utime(impl_file, (past, past));
-        compiler = JacCompiler();
-        prog = JacProgram();
-        def tag_of -> int {
-            code = compiler.get_bytecode(mod, prog);
-            assert code is not None , "get_bytecode returned None";
-            ns: dict[str, any] = {};
-            exec(code, ns);
-            return ns["Thing"]().get_tag();
-        }
-        assert tag_of() == 10 , "first compile should use the annex body";
-        # edit the annex in the SAME persistent process
-        write_body(20);
-        future = time.time() + 5;
-        os.utime(impl_file, (future, future));
-        got = tag_of();
-        assert got == 20 , (
-            "stale in-memory hub bytecode reused; expected 20 after "
-            + "annex edit, got "
-            + str(got)
-        );
     }
 }
 

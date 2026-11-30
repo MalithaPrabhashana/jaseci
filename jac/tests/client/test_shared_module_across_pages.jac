@@ -138,3 +138,53 @@ test "a shared module a later page grows is written with every page's pulls" {
         "grew the module, so no earlier walk reached it"
     );
 }
+
+test "the recorded digest of a client module describes the text its JS was built from" {
+    import time;
+    import from jaclang.compiler.driver.jir { ct_dep_digest }
+    proj = Path(mkdtemp(prefix="jac-client-record-")).resolve();
+    try {
+        main = proj / "main.jac";
+        _write(proj / "jac.toml", '[project]\nname = "client-record"\n');
+        _write(main, "first\n");
+        reads: list[str] = [];
+        def compile_to_js(
+            path: Path, source_root: (Path | None) = None
+        ) -> ClientArtifact {
+            text = path.read_text(encoding="utf-8").strip();
+            reads.append(text);
+            if len(reads) == 2 {
+                # the compile whose JS is written: the file changes while it runs
+                time.sleep(0.05);
+                _write(main, "second\n");
+            }
+            return _artifact(f"export const v = '{text}';\n", ["v"]);
+        }
+        jcc = JacClientCompiler(
+            project_dir=proj,
+            runtime_path=None,
+            compile_to_js_func=compile_to_js,
+            extract_exports_func=lambda (
+                manifest: (ClientManifest | None)
+            ) -> list[str] { return list(manifest.exports)
+                if manifest is not None
+                else []; },
+            extract_globals_func=lambda (
+                manifest: any, module: any
+            ) -> dict[str, any] { return {}; },
+            compiled_dir=proj / "compiled"
+        );
+        jcc.compile(None, main);
+        recorded = jcc.client_modules.get(str(main));
+        written = (proj / "compiled" / "main.js").read_text(encoding="utf-8");
+        built_from = "first" if "'first'" in written else "second";
+        _write(main, built_from + "\n");
+        expected = ct_dep_digest(str(main), with_annexes=True);
+    } finally {
+        shutil.rmtree(proj, ignore_errors=True);
+    }
+    assert reads == ["first", "first"] , reads;
+    assert recorded == expected , (
+        f"main.js was built from '{built_from}' but the record describes another revision"
+    );
+}

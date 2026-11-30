@@ -29,61 +29,109 @@ def _as_any(v: any) -> any {
 test "prepared modules reload through their source path, retrying a mid-reload source change" {
     import sys;
     import jaclang.compiler.driver.application as driver;
+    import from jaclang.compiler.driver.progstate { ModuleHub }
     import from jaclang.runtime.runtime { JacRuntime as Jac }
     import from jaclang.runtime.preparation_lock { SourcesChanged }
     import from jaclang.server.hmr { SOURCES_CHANGED_ATTEMPTS }
-    import from jaclang.compiler.driver.application { prepare_application }
     import from jaclang.runtime.prepared {
         initialize_application,
         load_prepared_module,
         forget
     }
     with tempfile.TemporaryDirectory() as tmp {
-        source_path = Path(tmp) / 'main.jac';
-        source_path.write_text('def value -> int { return 1; }\n');
-        application = prepare_application(str(source_path), Jac.get_program(), tmp);
+        main = Path(tmp).resolve() / 'main.jac';
+        helper = Path(tmp).resolve() / 'helper.jac';
+        def write_helper(value: int) {
+            helper.write_text(
+                'def helper_value -> int { return ' + str(value) + '; }\n'
+            );
+        }
+        body = 'import from helper { helper_value }\n\ndef value -> int { return helper_value(); }\n';
+        write_helper(1);
+        main.write_text(body);
+        application = driver.prepare_application(str(main), Jac.get_program(), tmp);
         module = initialize_application(application);
         prefix = module.__name__.split('.')[0];
         try {
             reloader = HotReloader(
                 base_path=tmp,
                 module_name=module.__name__,
-                entry_path=str(source_path),
+                entry_path=str(main),
                 watcher=JacFileWatcher(watch_paths=[tmp])
             );
-            original = driver.reprepare_application;
-            # (value, SourcesChanged raised before preparation succeeds)
-            for (value, failures) in [(2, 0), (3, 1), (4, SOURCES_CHANGED_ATTEMPTS)] {
-                label = f"failures={failures}";
+            original_prepare = driver.reprepare_application;
+            original_install = ModuleHub.install;
+            # (case, SourcesChanged raised first, when the helper changes)
+            rows = [
+                ("clean reload", 0, "before the reload"),
+                ("one SourcesChanged", 1, "before the reload"),
+                (
+                    "persistent SourcesChanged",
+                    SOURCES_CHANGED_ATTEMPTS,
+                    "before the reload"
+                ),
+                ("helper edited while it compiles", 0, "before install"),
+                ("helper edited after it compiled", 0, "after install")
+            ];
+            for (index, row) in enumerate(rows) {
+                (label, failures, point) = row;
+                value = index + 2;
                 calls: list[int] = [];
+                done: list[bool] = [];
+                def edit_helper {
+                    if not done {
+                        done.append(True);
+                        time.sleep(0.05);
+                        write_helper(value);
+                    }
+                }
                 def flaky(*args: any, **kwargs: any) -> any {
                     calls.append(1);
                     if len(calls) <= failures {
                         raise SourcesChanged("changed");
                     }
-                    return original(*args, **kwargs);
+                    return original_prepare(*args, **kwargs);
                 }
-                source_path.write_text(
-                    'def value -> int { return ' + str(value) + '; }\n'
-                );
+                def install(hub: any, path: str, mod: any) -> any {
+                    if path == str(helper) and point == "before install" {
+                        edit_helper();
+                    }
+                    prev = original_install(hub, path, mod);
+                    if path == str(helper) and point == "after install" {
+                        edit_helper();
+                    }
+                    return prev;
+                }
+                if point == "before the reload" {
+                    edit_helper();
+                }
+                main.write_text(body + '# ' + label + '\n');
                 with patch.object(driver, 'reprepare_application', flaky) {
-                    reloader._process_change(str(source_path));
+                    with patch.object(ModuleHub, 'install', install) {
+                        reloader._process_change(str(main));
+                    }
                 }
-                updated: any = load_prepared_module(str(source_path));
-                if failures < SOURCES_CHANGED_ATTEMPTS {
-                    assert not reloader.diagnostics() , label;
-                    assert updated.value() == value , label;
-                    assert updated is not module , label;
-                } else {
+                assert done , label;
+                if failures >= SOURCES_CHANGED_ATTEMPTS {
                     status = reloader.build_status();
                     assert status["status"] == "error" , label;
                     assert "SourcesChanged"
                         in status["diagnostics"][0]["message"] , label;
                     assert len(calls) == SOURCES_CHANGED_ATTEMPTS , label;
+                    continue;
                 }
+                if point == "before the reload" {
+                    assert not reloader.diagnostics() , f"{label}: the reload itself failed";
+                }
+                # The helper's own change event, as the watcher sends it.
+                reloader._process_change(str(helper));
+                assert not reloader.diagnostics() , label;
+                updated: any = load_prepared_module(str(main));
+                assert updated.value() == value , f"{label}: got {updated.value()}";
+                assert updated is not module , label;
             }
         } finally {
-            forget(str(source_path));
+            forget(str(main));
             for name in list(sys.modules) {
                 if name == prefix or name.startswith(prefix + '.') {
                     sys.modules.pop(name, None);
