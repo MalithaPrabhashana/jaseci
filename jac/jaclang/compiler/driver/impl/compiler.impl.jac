@@ -839,13 +839,16 @@ impl JacCompiler._client_deps_fresh(artifact: ClientArtifact) -> bool {
 }
 
 impl JacCompiler._persist_client_artifact(
-    full_target: str, artifact: ClientArtifact
+    full_target: str, artifact: ClientArtifact, actual_program: JacProgram
 ) -> None {
     try {
         write_module_cache(
             full_target,
             None,
-            extra_sections={SEC_CLIENT: client_artifact_bytes(artifact)}
+            extra_sections={SEC_CLIENT: client_artifact_bytes(artifact)},
+            unchanged=lambda -> bool { return actual_program.is_hub_entry_fresh(
+                JacProgram.hub_key(full_target)
+            ); }
         );
     } except Exception {}
 }
@@ -864,6 +867,9 @@ impl JacCompiler._get_client_artifact(
 ) -> (ClientArtifact | None) {
     full_target = JacProgram.hub_key(full_target);
     actual_program = self.selfhost.resolve(full_target, target_program);
+    if not actual_program.is_hub_entry_fresh(full_target) {
+        actual_program.invalidate_module(full_target);
+    }
     previous = actual_program.hub.client_artifacts.get(full_target);
     stored = cached_client_artifact(full_target) if previous is None else None;
     seen = previous if previous is not None else stored;
@@ -878,7 +884,7 @@ impl JacCompiler._get_client_artifact(
         built = built_client_artifact(ready);
         if built is not None {
             actual_program.hub.client_artifacts[full_target] = built;
-            self._persist_client_artifact(full_target, built);
+            self._persist_client_artifact(full_target, built, actual_program);
         }
         return built;
     }
@@ -918,7 +924,7 @@ impl JacCompiler._get_client_artifact(
     if built is not None {
         actual_program.hub.client_artifacts[full_target] = built;
         self._persist_module_cache(full_target, compiled, actual_program);
-        self._persist_client_artifact(full_target, built);
+        self._persist_client_artifact(full_target, built, actual_program);
     }
     return built;
 }
