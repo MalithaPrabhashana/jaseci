@@ -231,9 +231,6 @@ impl JacCompiler._get_bytecode(
             file_path=full_target, target_program=actual_program, options=options
         );
         if result.gen.py_bytecode {
-            if full_target not in actual_program.hub.stamps {
-                actual_program.hub.stamp(full_target);
-            }
             self._persist_module_cache(full_target, result, actual_program);
             if is_internal {
                 note_compiler_source_failure(full_target, '');
@@ -640,7 +637,7 @@ impl JacCompiler._persist_module_cache(
             cache_bc,
             extra_sections=sections,
             unchanged=lambda -> bool { return actual_program.is_hub_entry_fresh(
-                full_target
+                JacProgram.hub_key(full_target)
             ); }
         );
     } except Exception {}
